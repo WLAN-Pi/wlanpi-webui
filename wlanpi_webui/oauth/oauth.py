@@ -275,7 +275,10 @@ def _handle_authorize_post() -> Response:
         request_id, username=username, approve=decision == "approve"
     )
     if not result.ok or "error" in result.data:
-        if result.status_code == 503:
+        # A core outage surfaces either as HTTP 503 or as ``unavailable`` with no
+        # status code at all (connection refused, timeout, empty body). Keep the
+        # pending request in the session for either so the user can retry.
+        if result.unavailable or result.status_code == 503:
             session["oauth_request"] = request_id
             return _render_oauth_error(
                 "wlanpi-core is temporarily unavailable. Retry to return to the consent screen.",

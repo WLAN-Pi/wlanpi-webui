@@ -495,6 +495,76 @@ class TestOAuthAuthorizeFlow:
         with client.session_transaction() as sess:
             assert "oauth_request" not in sess
 
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            pytest.param(requests.ConnectionError("core down"), id="no-status"),
+            pytest.param(
+                _http_error({"error": "temporarily_unavailable"}, status_code=502),
+                id="502",
+            ),
+            pytest.param(
+                _http_error({"error": "temporarily_unavailable"}, status_code=504),
+                id="504",
+            ),
+        ],
+    )
+    def test_decision_core_outage_restores_oauth_request_for_retry(
+        self, client, monkeypatch, failure
+    ):
+        _sign_in(client, monkeypatch)
+        callback = (
+            "http://localhost:33418/oauth/callback"
+            "?code=code-999&state=xyz123&iss=https%3A%2F%2Fwlanpi-abc.local"
+        )
+        core_is_down = {"yes": True}
+        decisions: list[dict] = []
+
+        def fake_oauth_api(method, url, json_body=None, **kwargs):
+            if url == oauth_client.CORE_OAUTH_AUTHORIZE_URL:
+                return FakeResponse(PENDING_REQUEST)
+            if url == f"{oauth_client.CORE_OAUTH_REQUESTS_URL}/req-tok-abc123/decision":
+                if core_is_down["yes"]:
+                    raise failure
+                decisions.append(json_body)
+                return FakeResponse({"redirect_url": callback})
+            if url == f"{oauth_client.CORE_OAUTH_REQUESTS_URL}/req-tok-abc123":
+                return FakeResponse(PENDING_REQUEST)
+            raise AssertionError(f"Unexpected oauth URL: {url}")
+
+        monkeypatch.setattr(oauth_client, "make_api_request", fake_oauth_api)
+
+        csrf = _csrf_from_html(client.get(AUTHORIZE_QUERY).get_data(as_text=True))
+        resp = client.post(
+            "/oauth/authorize",
+            data={"csrf_token": csrf, "decision": "approve"},
+        )
+        assert resp.status_code == 503
+        assert 'href="/oauth/authorize"' in resp.get_data(as_text=True)
+        assert decisions == []
+        with client.session_transaction() as sess:
+            assert sess["oauth_request"] == "req-tok-abc123"
+
+        # Once core answers again, the retry link shows the consent screen and
+        # the decision is delivered exactly once.
+        core_is_down["yes"] = False
+        retry = client.get("/oauth/authorize")
+        assert retry.status_code == 200
+        assert "Claude Desktop (mcp-remote)" in retry.get_data(as_text=True)
+
+        approved = client.post(
+            "/oauth/authorize",
+            data={
+                "csrf_token": _csrf_from_html(retry.get_data(as_text=True)),
+                "decision": "approve",
+            },
+        )
+        assert approved.status_code == 303
+        assert approved.headers["Location"] == callback
+        assert decisions == [{"username": "wlanpi", "approve": True}]
+        with client.session_transaction() as sess:
+            assert "oauth_request" not in sess
+
     def test_other_pages_keep_global_csp(self, client, monkeypatch):
         login_resp = client.get("/login")
         assert login_resp.headers["Content-Security-Policy"] == CONTENT_SECURITY_POLICY
