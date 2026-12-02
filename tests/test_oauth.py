@@ -434,6 +434,67 @@ class TestOAuthAuthorizeFlow:
         assert resp.status_code == 503
         assert "wlanpi-core" in resp.get_data(as_text=True)
 
+    def test_decision_503_restores_oauth_request_and_retry_reaches_consent(
+        self, client, monkeypatch
+    ):
+        _sign_in(client, monkeypatch)
+
+        def fake_oauth_api(method, url, json_body=None, **kwargs):
+            if url == oauth_client.CORE_OAUTH_AUTHORIZE_URL:
+                return FakeResponse(PENDING_REQUEST)
+            if url == f"{oauth_client.CORE_OAUTH_REQUESTS_URL}/req-tok-abc123/decision":
+                raise _http_error({"error": "temporarily_unavailable"}, status_code=503)
+            if url == f"{oauth_client.CORE_OAUTH_REQUESTS_URL}/req-tok-abc123":
+                return FakeResponse(PENDING_REQUEST)
+            raise AssertionError(f"Unexpected oauth URL: {url}")
+
+        monkeypatch.setattr(oauth_client, "make_api_request", fake_oauth_api)
+
+        csrf = _csrf_from_html(client.get(AUTHORIZE_QUERY).get_data(as_text=True))
+        resp = client.post(
+            "/oauth/authorize",
+            data={"csrf_token": csrf, "decision": "approve"},
+        )
+        assert resp.status_code == 503
+        html = resp.get_data(as_text=True)
+        assert 'href="/oauth/authorize"' in html
+        with client.session_transaction() as sess:
+            assert sess["oauth_request"] == "req-tok-abc123"
+
+        retry = client.get("/oauth/authorize")
+        assert retry.status_code == 200
+        assert "Claude Desktop (mcp-remote)" in retry.get_data(as_text=True)
+
+    def test_decision_non_503_error_does_not_restore_oauth_request(
+        self, client, monkeypatch
+    ):
+        _sign_in(client, monkeypatch)
+
+        def fake_oauth_api(method, url, json_body=None, **kwargs):
+            if url == oauth_client.CORE_OAUTH_AUTHORIZE_URL:
+                return FakeResponse(PENDING_REQUEST)
+            if url == f"{oauth_client.CORE_OAUTH_REQUESTS_URL}/req-tok-abc123/decision":
+                raise _http_error(
+                    {
+                        "error": "invalid_request",
+                        "error_description": "Request expired",
+                    },
+                    status_code=400,
+                )
+            raise AssertionError(f"Unexpected oauth URL: {url}")
+
+        monkeypatch.setattr(oauth_client, "make_api_request", fake_oauth_api)
+
+        csrf = _csrf_from_html(client.get(AUTHORIZE_QUERY).get_data(as_text=True))
+        resp = client.post(
+            "/oauth/authorize",
+            data={"csrf_token": csrf, "decision": "approve"},
+        )
+        assert resp.status_code == 400
+        assert 'href="/oauth/authorize"' not in resp.get_data(as_text=True)
+        with client.session_transaction() as sess:
+            assert "oauth_request" not in sess
+
     def test_other_pages_keep_global_csp(self, client, monkeypatch):
         login_resp = client.get("/login")
         assert login_resp.headers["Content-Security-Policy"] == CONTENT_SECURITY_POLICY

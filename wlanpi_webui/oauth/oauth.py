@@ -90,12 +90,14 @@ def _render_oauth_error(
     message: str,
     status_code: int = 400,
     error_code: str | None = None,
+    retry_url: str | None = None,
 ) -> Response:
     response = make_response(
         render_template(
             "oauth_error.html",
             error=message,
             error_code=error_code,
+            retry_url=retry_url,
             hostname=get_hostname(),
         ),
         status_code,
@@ -273,6 +275,14 @@ def _handle_authorize_post() -> Response:
         request_id, username=username, approve=decision == "approve"
     )
     if not result.ok or "error" in result.data:
+        if result.status_code == 503:
+            session["oauth_request"] = request_id
+            return _render_oauth_error(
+                "wlanpi-core is temporarily unavailable. Retry to return to the consent screen.",
+                status_code=503,
+                error_code="temporarily_unavailable",
+                retry_url=url_for("oauth.authorize"),
+            )
         return _handle_authorize_error(result)
 
     redirect_url = result.data.get("redirect_url")
