@@ -5,10 +5,12 @@
 Localhost broker to wlanpi-core's internal OAuth 2.1 endpoints.
 
 Coded against the OAuth implementation plan (revision 4), section 1.1
-internal endpoint contracts (delivered by wlanpi-core CORE-6):
-- POST /api/v1/oauth/internal/authorize
-- GET  /api/v1/oauth/internal/requests/{id}
-- POST /api/v1/oauth/internal/requests/{id}/decision
+internal endpoint contracts (delivered by wlanpi-core CORE-6 and CORE-9):
+- POST   /api/v1/oauth/internal/authorize
+- GET    /api/v1/oauth/internal/requests/{id}
+- POST   /api/v1/oauth/internal/requests/{id}/decision
+- GET    /api/v1/oauth/internal/grants
+- DELETE /api/v1/oauth/internal/grants/{id}
 
 All calls go to localhost over HTTPS using the WebUI's reserved
 ``wlanpi-webui`` bearer token via ``make_api_request``.
@@ -27,6 +29,7 @@ from wlanpi_webui.utils import make_api_request
 CORE_OAUTH_INTERNAL_URL = "https://127.0.0.1:31415/api/v1/oauth/internal"
 CORE_OAUTH_AUTHORIZE_URL = f"{CORE_OAUTH_INTERNAL_URL}/authorize"
 CORE_OAUTH_REQUESTS_URL = f"{CORE_OAUTH_INTERNAL_URL}/requests"
+CORE_OAUTH_GRANTS_URL = f"{CORE_OAUTH_INTERNAL_URL}/grants"
 OAUTH_REQUEST_TIMEOUT = 10
 
 
@@ -47,6 +50,8 @@ def _json_or_empty(response: requests.Response | None) -> dict[str, Any]:
         payload = response.json()
     except (ValueError, AttributeError):
         return {}
+    if isinstance(payload, list):
+        return {"grants": payload}
     return payload if isinstance(payload, dict) else {}
 
 
@@ -54,11 +59,15 @@ def _call_core(
     method: str,
     url: str,
     json_body: dict[str, Any] | None = None,
+    params: dict[str, str] | None = None,
+    *,
+    allow_empty: bool = False,
 ) -> CoreOAuthResult:
     try:
         response = make_api_request(
             method,
             url,
+            params=params,
             json_body=json_body,
             timeout=OAUTH_REQUEST_TIMEOUT,
         )
@@ -75,7 +84,7 @@ def _call_core(
         return CoreOAuthResult(ok=False, data={}, status_code=None, unavailable=True)
 
     data = _json_or_empty(response)
-    if not data:
+    if not data and not allow_empty:
         return CoreOAuthResult(
             ok=False,
             data={},
@@ -103,4 +112,25 @@ def submit_decision(request_id: str, username: str, approve: bool) -> CoreOAuthR
         "POST",
         f"{CORE_OAUTH_REQUESTS_URL}/{encoded}/decision",
         json_body={"username": username, "approve": approve},
+    )
+
+
+def list_grants(username: str) -> CoreOAuthResult:
+    """List OAuth grants belonging to ``username`` (plan section 1.1 / CORE-9)."""
+    return _call_core(
+        "GET",
+        CORE_OAUTH_GRANTS_URL,
+        params={"username": username},
+        allow_empty=True,
+    )
+
+
+def revoke_grant(grant_id: str, username: str) -> CoreOAuthResult:
+    """Revoke one OAuth grant belonging to ``username`` (plan section 1.1 / CORE-9)."""
+    encoded = urllib.parse.quote(grant_id, safe="")
+    return _call_core(
+        "DELETE",
+        f"{CORE_OAUTH_GRANTS_URL}/{encoded}",
+        params={"username": username},
+        allow_empty=True,
     )

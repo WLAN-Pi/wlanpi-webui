@@ -1,8 +1,11 @@
+from typing import Any
+
 import requests
-from flask import redirect, render_template, request, session
+from flask import redirect, render_template, request, session, url_for
 
 from wlanpi_webui.auth.auth import csrf_required
-from wlanpi_webui.config import Config
+from wlanpi_webui.config import Config, get_hostname
+from wlanpi_webui.oauth.client import list_grants, revoke_grant
 from wlanpi_webui.settings import bp
 from wlanpi_webui.utils import (
     CORE_API_BASE,
@@ -171,3 +174,90 @@ def shutdown_device():
     else:
         queue_toast("Could not shut down the device.", "warning")
     return redirect(get_safe_referrer_target())
+
+
+def _normalize_grant(raw: dict[str, Any]) -> dict[str, Any]:
+    grant_id = raw.get("grant_id")
+    if grant_id is None:
+        grant_id = raw.get("id", "")
+    client_id = str(raw.get("client_id") or "")
+    client_name = str(raw.get("client_name") or client_id or "Unknown application")
+    is_dynamic = bool(
+        raw["is_dynamic"] if "is_dynamic" in raw else raw.get("dynamic", False)
+    )
+    raw_resources = raw.get("resources")
+    resources = (
+        [str(item) for item in raw_resources if isinstance(item, str) and item]
+        if isinstance(raw_resources, list)
+        else []
+    )
+    last_used = raw.get("last_used")
+    if last_used is None:
+        last_used = raw.get("last_used_at")
+    return {
+        "grant_id": str(grant_id),
+        "client_id": client_id,
+        "client_name": client_name,
+        "is_dynamic": is_dynamic,
+        "scope": str(raw.get("scope") or ""),
+        "resources": resources,
+        "created_at": str(raw.get("created_at") or ""),
+        "last_used": str(last_used) if last_used else None,
+        "revoked": bool(raw.get("revoked", False)),
+    }
+
+
+def _render_connected_apps_unavailable(message: str):
+    return (
+        render_template(
+            "oauth_error.html",
+            error=message,
+            error_code="temporarily_unavailable",
+            retry_url=url_for("settings.connected_apps"),
+            hostname=get_hostname(),
+        ),
+        503,
+    )
+
+
+@bp.route("/settings/connected-apps")
+def connected_apps():
+    """List OAuth grants for the currently signed-in user."""
+    username = session["user"]
+    result = list_grants(username)
+    if result.unavailable or not result.ok:
+        return _render_connected_apps_unavailable(
+            "Unable to reach wlanpi-core to load connected apps."
+        )
+    raw_grants = result.data.get("grants", [])
+    grants = [_normalize_grant(item) for item in raw_grants if isinstance(item, dict)]
+    if is_htmx(request):
+        return render_template("/partials/connected_apps.html", grants=grants)
+    return render_template("/extends/connected_apps.html", grants=grants)
+
+
+@bp.route("/settings/connected-apps/revoke", methods=["POST"])
+@csrf_required
+def revoke_connected_app():
+    """Revoke one OAuth grant belonging to the currently signed-in user."""
+    username = session["user"]
+    grant_id = (request.form.get("grant_id") or "").strip()
+    if not grant_id:
+        queue_toast("Choose an application grant to revoke.", "warning")
+        return redirect(url_for("settings.connected_apps"))
+
+    result = revoke_grant(grant_id, username=username)
+    if result.unavailable:
+        return _render_connected_apps_unavailable(
+            "Unable to reach wlanpi-core to revoke application access."
+        )
+    if result.ok:
+        if result.data.get("already_revoked"):
+            queue_toast("Application access was already revoked.", "success")
+        else:
+            queue_toast("Application access revoked.", "success")
+    elif result.status_code == 404:
+        queue_toast("Application access was already revoked.", "success")
+    else:
+        queue_toast("Could not revoke application access.", "warning")
+    return redirect(url_for("settings.connected_apps"))

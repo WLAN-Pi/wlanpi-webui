@@ -1,0 +1,71 @@
+<div class="page uk-flex uk-flex-1 uk-flex-column">
+  <div class="page-head">
+    <p class="page-eyebrow">Settings</p>
+    <h1 class="page-title">Connected apps</h1>
+    <p class="page-lede">Applications authorized via OAuth 2.1 for <strong>{{ current_user }}</strong>.</p>
+  </div>
+
+  <div class="uk-margin-bottom">
+    <a class="uk-button uk-button-default" href="/settings" hx-get="/settings" hx-target="#content" hx-swap="innerHTML" hx-push-url="true">
+      Back to settings
+    </a>
+  </div>
+
+  {% if not grants %}
+  <div class="uk-card uk-card-default uk-card-body">
+    <p class="uk-text-meta uk-margin-remove">No connected apps have been authorized for {{ current_user }}.</p>
+  </div>
+  {% else %}
+  <div class="uk-grid-small uk-child-width-1-1" uk-grid>
+    {% for grant in grants %}
+    <div>
+      <div class="uk-card uk-card-default uk-card-body">
+        <div class="uk-flex uk-flex-between uk-flex-middle uk-flex-wrap">
+          <div>
+            <h2 class="uk-card-title uk-margin-remove-bottom">{{ grant.client_name }}</h2>
+            <p class="uk-text-meta uk-margin-remove-top">
+              <code>{{ grant.client_id }}</code>
+              {% if grant.is_dynamic %}
+              <span class="uk-label uk-label-warning">Self-registered, unverified</span>
+              {% endif %}
+              {% if grant.revoked %}
+              <span class="uk-label">Revoked</span>
+              {% endif %}
+            </p>
+          </div>
+          {% if not grant.revoked %}
+          <div>
+            <form method="post" action="{{ url_for('settings.revoke_connected_app') }}">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="grant_id" value="{{ grant.grant_id }}">
+              <button class="uk-button uk-button-danger" type="submit">Revoke</button>
+            </form>
+          </div>
+          {% endif %}
+        </div>
+        <dl class="uk-description-list uk-margin-small-top uk-margin-remove-bottom">
+          {% if grant.resources %}
+          <dt>Resources</dt>
+          <dd>
+            {% for resource in grant.resources %}
+            <code>{{ resource }}</code>{% if not loop.last %}, {% endif %}
+            {% endfor %}
+          </dd>
+          {% endif %}
+          {% if grant.scope %}
+          <dt>Scope</dt>
+          <dd><code>{{ grant.scope }}</code></dd>
+          {% endif %}
+          {% if grant.created_at %}
+          <dt>Authorized</dt>
+          <dd>{{ grant.created_at }}</dd>
+          {% endif %}
+          <dt>Last used</dt>
+          <dd>{{ grant.last_used or "Never" }}</dd>
+        </dl>
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+  {% endif %}
+</div>
