@@ -50,8 +50,6 @@ def _json_or_empty(response: requests.Response | None) -> dict[str, Any]:
         payload = response.json()
     except (ValueError, AttributeError):
         return {}
-    if isinstance(payload, list):
-        return {"grants": payload}
     return payload if isinstance(payload, dict) else {}
 
 

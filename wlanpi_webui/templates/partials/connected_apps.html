@@ -11,7 +11,17 @@
     </a>
   </div>
 
-  {% if not grants %}
+  {% if error_message %}
+  <div class="uk-alert-{{ error_kind | default('danger') }}" uk-alert>
+    <p>{{ error_message }}</p>
+    <p class="uk-margin-small-top uk-margin-remove-bottom">
+      <a class="uk-button uk-button-default uk-button-small" href="{{ url_for('settings.connected_apps') }}"
+        hx-get="{{ url_for('settings.connected_apps') }}" hx-target="#content" hx-swap="innerHTML" hx-push-url="true">
+        Try again
+      </a>
+    </p>
+  </div>
+  {% elif not grants %}
   <div class="uk-card uk-card-default uk-card-body">
     <p class="uk-text-meta uk-margin-remove">No connected apps have been authorized for {{ current_user }}.</p>
   </div>
@@ -35,7 +45,11 @@
           </div>
           {% if not grant.revoked %}
           <div>
-            <form method="post" action="{{ url_for('settings.revoke_connected_app') }}">
+            <form method="post" action="{{ url_for('settings.revoke_connected_app') }}"
+              hx-post="{{ url_for('settings.revoke_connected_app') }}" hx-target="#content" hx-swap="innerHTML"
+              hx-indicator=".progress"
+              hx-confirm="Revoke access for {{ grant.client_name }}? The application will need to sign in again."
+              data-confirm-ok="Revoke">
               <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
               <input type="hidden" name="grant_id" value="{{ grant.grant_id }}">
               <button class="uk-button uk-button-danger" type="submit">Revoke</button>
