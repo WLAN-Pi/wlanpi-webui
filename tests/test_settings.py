@@ -8,13 +8,16 @@ from wlanpi_webui.app import create_app
 
 
 class FakeResponse:
-    def __init__(self, payload):
+    def __init__(self, payload=None, status_code=200):
         self._payload = payload
+        self.status_code = status_code
 
     def raise_for_status(self):
         pass
 
     def json(self):
+        if self._payload is None:
+            raise ValueError("No JSON body")
         return self._payload
 
 
@@ -442,3 +445,258 @@ class TestJournalStorage:
             client.post("/settings/journal", data={"storage": "volatile"}).status_code
             == 400
         )
+
+
+# Fixture shapes matching the built CORE-9 GrantList / GrantView contract
+# (wlanpi_core/schemas/oauth/__init__.py): int grant_id, ISO timestamps, 204 DELETE.
+SAMPLE_GRANTS = [
+    {
+        "grant_id": 42,
+        "client_id": "dcr-abc123",
+        "client_name": "Claude Desktop (mcp-remote)",
+        "is_dynamic": True,
+        "scope": "wlanpi",
+        "resources": [
+            "https://wlanpi-abc.local:31415",
+            "https://wlanpi-abc.local:8767/mcp",
+        ],
+        "created_at": "2026-12-02T05:00:00Z",
+        "last_used": "2026-12-02T06:15:00+00:00",
+        "revoked": False,
+    },
+    {
+        "grant_id": 43,
+        "client_id": "wlanpi-mcp-cli",
+        "client_name": "WLAN Pi MCP CLI",
+        "is_dynamic": False,
+        "scope": "wlanpi",
+        "resources": ["https://wlanpi-abc.local:31415"],
+        "created_at": "2026-12-01T12:00:00",
+        "last_used": None,
+        "revoked": True,
+    },
+]
+
+
+class TestConnectedApps:
+    """Tests for the Connected apps OAuth grant management page (WEBUI-3)."""
+
+    def test_requires_login(self, client):
+        assert client.get("/settings/connected-apps").status_code == 302
+        assert client.post("/settings/connected-apps/revoke").status_code == 302
+
+    def test_reachable_from_settings(self, client, monkeypatch):
+        _login(client, monkeypatch)
+        resp = client.get("/settings")
+        assert resp.status_code == 200
+        assert b"/settings/connected-apps" in resp.data
+        assert b"Connected apps" in resp.data
+
+    def test_lists_session_users_grants_with_badges_and_ignores_query_username(
+        self, client, monkeypatch
+    ):
+        from wlanpi_webui.oauth import client as oauth_client
+
+        calls = []
+
+        def fake_api(method, url, params=None, **kwargs):
+            calls.append((method, url, params))
+            return FakeResponse({"grants": SAMPLE_GRANTS})
+
+        monkeypatch.setattr(oauth_client, "make_api_request", fake_api)
+        _login(client, monkeypatch)
+
+        resp = client.get("/settings/connected-apps?username=other-admin")
+        assert resp.status_code == 200
+        html = resp.get_data(as_text=True)
+
+        assert calls == [
+            (
+                "GET",
+                oauth_client.CORE_OAUTH_GRANTS_URL,
+                {"username": "wlanpi"},
+            )
+        ]
+        assert "Claude Desktop (mcp-remote)" in html
+        assert "Self-registered, unverified" in html
+        assert "WLAN Pi MCP CLI" in html
+        assert "Revoked" in html
+        assert "https://wlanpi-abc.local:8767/mcp" in html
+        # Human-readable timestamps instead of raw ISO strings.
+        assert "2026-12-02 05:00 UTC" in html
+        assert "2026-12-02 06:15 UTC" in html
+        assert "2026-12-01 12:00 UTC" in html
+        assert "2026-12-02T05:00:00Z" not in html
+        assert "Never" in html
+        # Only the active grant (42) renders a Revoke form; revoked grant (43) does not.
+        assert 'name="grant_id" value="42"' in html
+        assert 'name="grant_id" value="43"' not in html
+        # Revoke form uses the CSP-safe htmx confirm dialog.
+        revoke_form = re.search(
+            r'<form[^>]*action="/settings/connected-apps/revoke"[^>]*>', html
+        )
+        assert revoke_form is not None
+        assert "hx-confirm=" in revoke_form.group(0)
+        assert 'data-confirm-ok="Revoke"' in revoke_form.group(0)
+        assert "onclick=" not in html
+        # Preseeded client (is_dynamic=False) has no second unverified badge.
+        assert html.count("Self-registered, unverified") == 1
+
+    def test_htmx_returns_partial(self, client, monkeypatch):
+        from wlanpi_webui.oauth import client as oauth_client
+
+        monkeypatch.setattr(
+            oauth_client,
+            "make_api_request",
+            lambda *a, **k: FakeResponse({"grants": []}),
+        )
+        _login(client, monkeypatch)
+        resp = client.get("/settings/connected-apps", headers={"hx-request": "true"})
+        assert resp.status_code == 200
+        assert b"<html" not in resp.data
+        assert b"No connected apps" in resp.data
+
+    def test_revoke_requires_csrf(self, client, monkeypatch):
+        from wlanpi_webui.oauth import client as oauth_client
+
+        called = False
+
+        def fake_api(*a, **k):
+            nonlocal called
+            called = True
+            return FakeResponse(status_code=204)
+
+        monkeypatch.setattr(oauth_client, "make_api_request", fake_api)
+        _login(client, monkeypatch)
+
+        resp = client.post("/settings/connected-apps/revoke", data={"grant_id": "42"})
+        assert resp.status_code == 400
+        assert not called
+
+    def test_revoke_uses_session_user_and_ignores_form_username(
+        self, client, monkeypatch
+    ):
+        from wlanpi_webui.oauth import client as oauth_client
+
+        calls = []
+
+        def fake_api(method, url, params=None, **kwargs):
+            calls.append((method, url, params))
+            return FakeResponse(status_code=204)
+
+        monkeypatch.setattr(oauth_client, "make_api_request", fake_api)
+        _login(client, monkeypatch)
+
+        resp = client.post(
+            "/settings/connected-apps/revoke",
+            data={
+                "csrf_token": _csrf(client),
+                "grant_id": "42",
+                "username": "someone-else",
+            },
+        )
+        assert resp.status_code == 302
+        assert resp.headers["Location"].endswith("/settings/connected-apps")
+        assert calls == [
+            (
+                "DELETE",
+                f"{oauth_client.CORE_OAUTH_GRANTS_URL}/42",
+                {"username": "wlanpi"},
+            )
+        ]
+        with client.session_transaction() as sess:
+            assert sess["wlanpi_toast"] == {
+                "message": "Application access revoked.",
+                "status": "success",
+            }
+
+    def test_revoke_404_warns_not_your_app(self, client, monkeypatch):
+        import requests
+
+        from wlanpi_webui.oauth import client as oauth_client
+
+        def fake_api(method, url, params=None, **kwargs):
+            raise requests.HTTPError(
+                response=FakeResponse({"detail": "Grant not found"}, status_code=404)
+            )
+
+        monkeypatch.setattr(oauth_client, "make_api_request", fake_api)
+        _login(client, monkeypatch)
+
+        resp = client.post(
+            "/settings/connected-apps/revoke",
+            data={"csrf_token": _csrf(client), "grant_id": "999"},
+        )
+        assert resp.status_code == 302
+        assert resp.headers["Location"].endswith("/settings/connected-apps")
+        with client.session_transaction() as sess:
+            assert sess["wlanpi_toast"] == {
+                "message": "No such app for your account.",
+                "status": "warning",
+            }
+
+    @pytest.mark.parametrize(
+        ("status_code", "expected_text"),
+        [
+            (429, "Too many requests to wlanpi-core"),
+            (422, "Could not load connected apps from wlanpi-core."),
+        ],
+    )
+    def test_list_4xx_renders_warning_not_outage(
+        self, client, monkeypatch, status_code, expected_text
+    ):
+        import requests
+
+        from wlanpi_webui.oauth import client as oauth_client
+
+        def fake_api(*a, **k):
+            raise requests.HTTPError(
+                response=FakeResponse({"detail": "rejected"}, status_code=status_code)
+            )
+
+        monkeypatch.setattr(oauth_client, "make_api_request", fake_api)
+        _login(client, monkeypatch)
+
+        resp = client.get("/settings/connected-apps")
+        assert resp.status_code == status_code
+        html = resp.get_data(as_text=True)
+        assert expected_text in html
+        assert "Unable to reach wlanpi-core" not in html
+        assert "Authorization error" not in html
+        assert "Go to login" not in html
+        assert 'href="/settings"' in html
+        assert 'href="/settings/connected-apps"' in html
+
+    def test_core_down_renders_graceful_error_page_on_list_and_revoke(
+        self, client, monkeypatch
+    ):
+        import requests
+
+        from wlanpi_webui.oauth import client as oauth_client
+
+        def boom(*a, **k):
+            raise requests.ConnectionError("core unreachable")
+
+        monkeypatch.setattr(oauth_client, "make_api_request", boom)
+        _login(client, monkeypatch)
+
+        get_resp = client.get("/settings/connected-apps")
+        assert get_resp.status_code == 503
+        get_html = get_resp.get_data(as_text=True)
+        assert "Unable to reach wlanpi-core" in get_html
+        assert "Authorization error" not in get_html
+        assert "Go to login" not in get_html
+        assert 'href="/settings"' in get_html
+        assert 'href="/settings/connected-apps"' in get_html
+
+        post_resp = client.post(
+            "/settings/connected-apps/revoke",
+            data={"csrf_token": _csrf(client), "grant_id": "42"},
+        )
+        assert post_resp.status_code == 503
+        post_html = post_resp.get_data(as_text=True)
+        assert "Unable to reach wlanpi-core" in post_html
+        assert "Authorization error" not in post_html
+        assert "Go to login" not in post_html
+        assert 'href="/settings"' in post_html
+        assert 'href="/settings/connected-apps"' in post_html

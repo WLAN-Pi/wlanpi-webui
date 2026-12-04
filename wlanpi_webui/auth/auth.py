@@ -499,7 +499,11 @@ def _throttled_message(wait: int) -> str:
 
 def _login_session(username: str) -> None:
     """Start a fresh session and register it server-side."""
+    # Preserve a pending OAuth authorize request across login/password-change.
+    oauth_request = session.get("oauth_request")
     session.clear()
+    if isinstance(oauth_request, str) and oauth_request:
+        session["oauth_request"] = oauth_request
     sid = secrets.token_urlsafe(32)
     account = _account(username)
     now = boot_clock()
@@ -546,6 +550,8 @@ def login():
             if status == "success":
                 _clear_failures(keys)
                 _login_session(username)
+                if session.get("oauth_request"):
+                    return redirect(url_for("oauth.authorize"))
                 return redirect("/")
             if status == "password_change_required":
                 # Carried in the signed session, not the URL, so it stays out of
@@ -556,6 +562,8 @@ def login():
                 _record_failure(keys, username)
             return _render_login(MESSAGES.get(status, MESSAGES["failure"]), 401)
     if session.get("user"):
+        if session.get("oauth_request"):
+            return redirect(url_for("oauth.authorize"))
         return redirect("/")
     expired = request.args.get("reason") == "expired"
     return render_template("login.html", expired=expired, hostname=get_hostname())
@@ -592,6 +600,8 @@ def change_password():
                     _clear_failures(keys)
                     _revoke_user_sessions(username)
                     _login_session(username)
+                    if session.get("oauth_request"):
+                        return redirect(url_for("oauth.authorize"))
                     return redirect("/")
                 if status in _FAILED_GUESS or status not in MESSAGES:
                     _record_failure(keys, username)
