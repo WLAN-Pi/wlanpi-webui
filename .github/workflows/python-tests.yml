@@ -1,0 +1,66 @@
+name: Run Python Tests
+
+on:
+  # Allow manual runs of workflow from Actions tab
+  workflow_dispatch:
+
+  push:
+    branches:
+      - main
+    paths-ignore: # ignore files that don't change build output
+      - '**/*.md'
+      - .github/dependabot.yml
+      - .gitignore
+      - LICENSE
+  pull_request:
+    paths-ignore: # ignore files that don't change build output
+      - '**/*.md'
+      - .github/dependabot.yml
+      - .gitignore
+      - LICENSE
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  python-tests:
+    name: Python Tests
+    runs-on: "${{ vars.RUNS_ON || 'ubuntu-26.04' }}"
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v7
+
+    - name: Set up Python 3.13
+      uses: actions/setup-python@v7
+      with:
+        python-version: "3.13"
+
+    - name: Install system build dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install --yes build-essential
+
+    - name: Install tox
+      run: |
+        python -m ensurepip --upgrade
+        python -m pip install --upgrade "tox>=4"
+
+    - name: Run tests
+      id: tests
+      run: |
+        tox -e py313
+
+  discord-workflow-status:
+    if: ${{ always() && github.repository_owner == 'WLAN-Pi' && ! github.event.pull_request.head.repo.fork && github.actor != 'dependabot[bot]' }}
+    name: Post Workflow Status to Discord
+    needs:
+      - python-tests
+    uses: WLAN-Pi/gh-workflows/.github/workflows/discord-workflow-status.yml@main
+    permissions:
+      actions: read
+      contents: read
+    with:
+      parent_run_id: ${{ github.run_id }}
+    secrets: inherit
