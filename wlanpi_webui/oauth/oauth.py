@@ -73,9 +73,9 @@ def build_consent_csp(redirect_uri: str | None = None) -> str:
     """Build the per-response CSP for ``/oauth/authorize``.
 
     Starts from the global WebUI policy, tightens ``frame-ancestors`` to
-    ``'none'``, extends ``form-action`` with the validated redirect origin
-    when present so browsers allow the post-consent 303 redirect, and never
-    includes ``upgrade-insecure-requests``.
+    ``'none'``, and extends ``form-action`` with the validated redirect origin
+    when present: Chromium checks ``form-action`` against the redirect that
+    follows a form POST, and blocks the post-consent 303 without it.
     """
     policy = CONTENT_SECURITY_POLICY.replace(
         "frame-ancestors 'self'", "frame-ancestors 'none'"
@@ -110,9 +110,6 @@ def _normalized_resources(data: dict[str, Any]) -> list[str]:
     raw = data.get("resources")
     if isinstance(raw, list):
         return [str(item) for item in raw if isinstance(item, str) and item]
-    single = data.get("resource")
-    if isinstance(single, str) and single:
-        return [single]
     return []
 
 
@@ -275,9 +272,9 @@ def _handle_authorize_post() -> Response:
         request_id, username=username, approve=decision == "approve"
     )
     if not result.ok or "error" in result.data:
-        # A core outage surfaces either as HTTP 503 or as ``unavailable`` with no
-        # status code at all (connection refused, timeout, empty body). Keep the
-        # pending request in the session for either so the user can retry.
+        # _call_core marks connection errors, timeouts, empty bodies and
+        # 502/503/504 answers as ``unavailable``. Keep the pending request in
+        # the session for those so the user can retry.
         if result.unavailable or result.status_code == 503:
             session["oauth_request"] = request_id
             return _render_oauth_error(
