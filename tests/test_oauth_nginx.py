@@ -1,4 +1,4 @@
-"""Config-text assertions for the OAuth 2.1 nginx locations (WEBUI-1)."""
+"""Config-text assertions for the OAuth nginx locations."""
 
 import re
 from pathlib import Path

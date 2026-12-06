@@ -1,6 +1,6 @@
 #!/usr/bin/python3
 
-"""wlanpi_webui.oauth: OAuth 2.1 login and consent UI blueprint."""
+"""wlanpi_webui.oauth: OAuth login and consent UI blueprint."""
 
 from flask import Blueprint
 

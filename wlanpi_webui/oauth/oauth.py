@@ -2,7 +2,7 @@
 
 """wlanpi_webui.oauth.oauth
 
-OAuth 2.1 authorization and consent UI served on ``/oauth/authorize``.
+OAuth authorization and consent UI served on ``/oauth/authorize``.
 """
 
 from __future__ import annotations

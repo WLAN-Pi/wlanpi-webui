@@ -447,7 +447,7 @@ class TestJournalStorage:
         )
 
 
-# Fixture shapes matching the built CORE-9 GrantList / GrantView contract
+# Fixture shapes of wlanpi-core's GrantList / GrantView schemas
 # (wlanpi_core/schemas/oauth/__init__.py): int grant_id, ISO timestamps, 204 DELETE.
 SAMPLE_GRANTS = [
     {
@@ -479,7 +479,7 @@ SAMPLE_GRANTS = [
 
 
 class TestConnectedApps:
-    """Tests for the Connected apps OAuth grant management page (WEBUI-3)."""
+    """Tests for the Connected apps OAuth grant management page."""
 
     def test_requires_login(self, client):
         assert client.get("/settings/connected-apps").status_code == 302

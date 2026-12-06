@@ -2,10 +2,8 @@
 
 """wlanpi_webui.oauth.client
 
-Localhost broker to wlanpi-core's internal OAuth 2.1 endpoints.
-
-Coded against the OAuth implementation plan (revision 4), section 1.1
-internal endpoint contracts (delivered by wlanpi-core CORE-6 and CORE-9):
+Localhost broker to wlanpi-core's internal OAuth endpoints
+(wlanpi_core/api/oauth_internal_api.py):
 - POST   /api/v1/oauth/internal/authorize
 - GET    /api/v1/oauth/internal/requests/{id}
 - POST   /api/v1/oauth/internal/requests/{id}/decision
@@ -114,7 +112,7 @@ def submit_decision(request_id: str, username: str, approve: bool) -> CoreOAuthR
 
 
 def list_grants(username: str) -> CoreOAuthResult:
-    """List OAuth grants belonging to ``username`` (plan section 1.1 / CORE-9)."""
+    """List OAuth grants belonging to ``username``."""
     return _call_core(
         "GET",
         CORE_OAUTH_GRANTS_URL,
@@ -124,7 +122,7 @@ def list_grants(username: str) -> CoreOAuthResult:
 
 
 def revoke_grant(grant_id: str, username: str) -> CoreOAuthResult:
-    """Revoke one OAuth grant belonging to ``username`` (plan section 1.1 / CORE-9)."""
+    """Revoke one OAuth grant belonging to ``username``."""
     encoded = urllib.parse.quote(grant_id, safe="")
     return _call_core(
         "DELETE",

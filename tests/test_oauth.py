@@ -1,4 +1,4 @@
-"""Tests for OAuth 2.1 login and consent UI (WEBUI-2)."""
+"""Tests for the OAuth login and consent UI."""
 
 from __future__ import annotations
 
@@ -22,7 +22,8 @@ AUTHORIZE_QUERY = (
     "&resource=https%3A%2F%2Fwlanpi-abc.local%3A8767%2Fmcp"
 )
 
-# Fixture shapes matching plan section 1.1 internal OAuth contracts (CORE-6).
+# Fixture shape of wlanpi-core's PendingAuthorization schema
+# (wlanpi_core/schemas/oauth/__init__.py).
 PENDING_REQUEST = {
     "request_id": "req-tok-abc123",
     "client_id": "dcr-client-1",
@@ -31,7 +32,6 @@ PENDING_REQUEST = {
     "redirect_uri": "http://localhost:33418/oauth/callback",
     "scope": "wlanpi",
     "resources": ["https://wlanpi-abc.local:8767/mcp"],
-    "state": "xyz123",
 }
 
 
