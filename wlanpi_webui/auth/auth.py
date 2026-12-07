@@ -71,6 +71,8 @@ MAX_TRACKED = 4096
 # wlanpi-core refuses longer usernames, so a failure keys on no more than this.
 MAX_USERNAME = 128
 
+OAUTH_RESUME_KEYS = ("oauth_query", "oauth_request")
+
 # Core statuses (and core HTTP errors, see _core_status) shown to the user.
 MESSAGES = {
     None: "Unable to reach wlanpi-core. Is the service running?",
@@ -500,10 +502,9 @@ def _throttled_message(wait: int) -> str:
 def _login_session(username: str) -> None:
     """Start a fresh session and register it server-side."""
     # Preserve a pending OAuth authorize request across login/password-change.
-    oauth_request = session.get("oauth_request")
+    oauth_resume = {key: session[key] for key in OAUTH_RESUME_KEYS if key in session}
     session.clear()
-    if isinstance(oauth_request, str) and oauth_request:
-        session["oauth_request"] = oauth_request
+    session.update(oauth_resume)
     sid = secrets.token_urlsafe(32)
     account = _account(username)
     now = boot_clock()
@@ -522,6 +523,12 @@ def _login_session(username: str) -> None:
     session.permanent = True
     with _state()["lock"]:
         _state()["account_checked"][sid] = now
+
+
+def _signed_in_redirect():
+    if any(key in session for key in OAUTH_RESUME_KEYS):
+        return redirect(url_for("oauth.authorize"))
+    return redirect("/")
 
 
 def _revoke_user_sessions(username: str) -> None:
@@ -550,9 +557,7 @@ def login():
             if status == "success":
                 _clear_failures(keys)
                 _login_session(username)
-                if session.get("oauth_request"):
-                    return redirect(url_for("oauth.authorize"))
-                return redirect("/")
+                return _signed_in_redirect()
             if status == "password_change_required":
                 # Carried in the signed session, not the URL, so it stays out of
                 # access logs and browser history.
@@ -562,9 +567,7 @@ def login():
                 _record_failure(keys, username)
             return _render_login(MESSAGES.get(status, MESSAGES["failure"]), 401)
     if session.get("user"):
-        if session.get("oauth_request"):
-            return redirect(url_for("oauth.authorize"))
-        return redirect("/")
+        return _signed_in_redirect()
     expired = request.args.get("reason") == "expired"
     return render_template("login.html", expired=expired, hostname=get_hostname())
 
@@ -600,9 +603,7 @@ def change_password():
                     _clear_failures(keys)
                     _revoke_user_sessions(username)
                     _login_session(username)
-                    if session.get("oauth_request"):
-                        return redirect(url_for("oauth.authorize"))
-                    return redirect("/")
+                    return _signed_in_redirect()
                 if status in _FAILED_GUESS or status not in MESSAGES:
                     _record_failure(keys, username)
                 if status == "failure" or status not in MESSAGES:

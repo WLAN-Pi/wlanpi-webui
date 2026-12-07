@@ -8,7 +8,7 @@ OAuth authorization and consent UI served on ``/oauth/authorize``.
 from __future__ import annotations
 
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 from flask import (
     Response,
@@ -22,7 +22,12 @@ from flask import (
 )
 
 from wlanpi_webui.app import CONTENT_SECURITY_POLICY
-from wlanpi_webui.auth.auth import account_still_allowed, end_session, validate_csrf
+from wlanpi_webui.auth.auth import (
+    OAUTH_RESUME_KEYS,
+    account_still_allowed,
+    end_session,
+    validate_csrf,
+)
 from wlanpi_webui.config import get_hostname
 from wlanpi_webui.oauth import bp
 from wlanpi_webui.oauth.client import (
@@ -31,6 +36,20 @@ from wlanpi_webui.oauth.client import (
     get_pending_request,
     submit_decision,
 )
+from wlanpi_webui.utils import boot_clock
+
+# ponytail: the query waits in the session cookie (4 KB in browsers) while the
+# user signs in, so a longer one is refused when signed out. Raise the ceiling
+# by keeping the query server-side if a real client needs more.
+MAX_SAVED_QUERY = 2048
+# Seconds on the boot clock; core holds a pending request for the same time.
+SAVED_QUERY_LIFETIME = 600
+
+
+@bp.after_request
+def _no_store(response: Response) -> Response:
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 def extract_redirect_origin(redirect_uri: str | None) -> str | None:
@@ -113,7 +132,7 @@ def _normalized_resources(data: dict[str, Any]) -> list[str]:
     return []
 
 
-def _render_consent(data: dict[str, Any]) -> Response:
+def _render_consent(data: dict[str, Any], request_id: str) -> Response:
     redirect_uri = data.get("redirect_uri")
     if not isinstance(redirect_uri, str) or not extract_redirect_origin(redirect_uri):
         session.pop("oauth_request", None)
@@ -135,6 +154,7 @@ def _render_consent(data: dict[str, Any]) -> Response:
             hostname=get_hostname(),
             resources=resources,
             scope=scope,
+            request_id=request_id,
         ),
         200,
     )
@@ -148,17 +168,34 @@ def _redirect_to_login_preserving_oauth() -> Response:
     return response
 
 
-def _ensure_signed_in_and_allowed() -> Response | None:
-    """Return a redirect to /login if unauthenticated or account is disallowed."""
-    if not session.get("user"):
-        return _redirect_to_login_preserving_oauth()
-    if not account_still_allowed():
-        oauth_request = session.get("oauth_request")
+def _ensure_signed_in_and_allowed(
+    query: str | None = None, request_id: str | None = None
+) -> Response | None:
+    """Return a redirect to /login if unauthenticated or account is disallowed.
+
+    ``query`` or ``request_id`` is the authorize request to resume after
+    sign-in; it replaces one saved earlier.
+    """
+    if session.get("user"):
+        if account_still_allowed():
+            return None
+        resume = {key: session[key] for key in OAUTH_RESUME_KEYS if key in session}
         end_session()
-        if isinstance(oauth_request, str) and oauth_request:
-            session["oauth_request"] = oauth_request
-        return _redirect_to_login_preserving_oauth()
-    return None
+        session.update(resume)
+    if query is not None:
+        if len(query) > MAX_SAVED_QUERY:
+            return _render_oauth_error(
+                "The authorization request is too long to keep while you sign in. "
+                "Sign in to the WLAN Pi first, then start again from the application.",
+                status_code=400,
+                error_code="invalid_request",
+            )
+        session.pop("oauth_request", None)
+        session["oauth_query"] = [query, boot_clock()]
+    elif request_id:
+        session.pop("oauth_query", None)
+        session["oauth_request"] = request_id
+    return _redirect_to_login_preserving_oauth()
 
 
 def _handle_authorize_error(result: CoreOAuthResult) -> Response:
@@ -201,31 +238,29 @@ def authorize():
 def _handle_authorize_get() -> Response:
     if request.args:
         if any(len(values) > 1 for _key, values in request.args.lists()):
-            session.pop("oauth_request", None)
             return _render_oauth_error(
                 "Duplicate authorization parameters are not allowed.",
                 status_code=400,
                 error_code="invalid_request",
             )
-        result = authorize_request(request.args.to_dict(flat=True))
+        # Core stores a row per call, so only a signed-in user's request reaches it.
+        params = request.args.to_dict(flat=True)
+        login_redirect = _ensure_signed_in_and_allowed(query=urlencode(params))
+        if login_redirect is not None:
+            return login_redirect
+        result = authorize_request(params)
         if not result.ok or "error" in result.data:
             return _handle_authorize_error(result)
         request_id = result.data.get("request_id")
         if not isinstance(request_id, str) or not request_id:
-            session.pop("oauth_request", None)
             return _render_oauth_error(
                 "wlanpi-core returned an invalid authorization response.",
                 status_code=503,
                 error_code="server_error",
             )
-        session["oauth_request"] = request_id
-        login_redirect = _ensure_signed_in_and_allowed()
-        if login_redirect is not None:
-            return login_redirect
-        return _render_consent(result.data)
+        return _render_consent(result.data, request_id)
 
-    request_id = session.get("oauth_request")
-    if not isinstance(request_id, str) or not request_id:
+    if not any(key in session for key in OAUTH_RESUME_KEYS):
         return _render_oauth_error(
             "No pending authorization request was found.",
             status_code=400,
@@ -235,19 +270,35 @@ def _handle_authorize_get() -> Response:
     if login_redirect is not None:
         return login_redirect
 
+    saved = session.pop("oauth_query", None)
+    if saved:
+        query, saved_at = saved
+        if not 0 <= boot_clock() - saved_at <= SAVED_QUERY_LIFETIME:
+            return _render_oauth_error(
+                "The authorization request has expired. Start again from the application.",
+                status_code=400,
+                error_code="invalid_request",
+            )
+        response = make_response(redirect(f"{url_for('oauth.authorize')}?{query}"))
+        response.headers["Content-Security-Policy"] = build_consent_csp()
+        return response
+
+    request_id = session["oauth_request"]
     result = get_pending_request(request_id)
     if not result.ok or "error" in result.data:
         if not result.unavailable:
             session.pop("oauth_request", None)
         return _handle_authorize_error(result)
-    return _render_consent(result.data)
+    return _render_consent(result.data, request_id)
 
 
 def _handle_authorize_post() -> Response:
     if not validate_csrf():
         abort(400, description="Missing or invalid CSRF token")
 
-    login_redirect = _ensure_signed_in_and_allowed()
+    # From the form, not the session: a newer consent page must not take this decision.
+    request_id = request.form.get("request_id", "")
+    login_redirect = _ensure_signed_in_and_allowed(request_id=request_id)
     if login_redirect is not None:
         return login_redirect
 
@@ -259,8 +310,9 @@ def _handle_authorize_post() -> Response:
             error_code="invalid_request",
         )
 
-    request_id = session.pop("oauth_request", None)
-    if not isinstance(request_id, str) or not request_id:
+    if session.get("oauth_request") == request_id:
+        session.pop("oauth_request")
+    if not request_id:
         return _render_oauth_error(
             "The authorization request has expired or was already completed.",
             status_code=400,

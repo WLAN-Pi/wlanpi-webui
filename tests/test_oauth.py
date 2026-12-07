@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 import requests
@@ -10,7 +11,12 @@ import requests
 from wlanpi_webui.app import CONTENT_SECURITY_POLICY, create_app
 from wlanpi_webui.auth import auth as auth_mod
 from wlanpi_webui.oauth import client as oauth_client
-from wlanpi_webui.oauth.oauth import build_consent_csp, extract_redirect_origin
+from wlanpi_webui.oauth.oauth import (
+    MAX_SAVED_QUERY,
+    SAVED_QUERY_LIFETIME,
+    build_consent_csp,
+    extract_redirect_origin,
+)
 
 AUTHORIZE_QUERY = (
     "/oauth/authorize?response_type=code"
@@ -52,6 +58,15 @@ def _csrf_from_html(html: str) -> str:
     match = re.search(r'name="csrf_token"\s+value="([^"]+)"', html)
     assert match is not None, "csrf_token hidden input missing"
     return match.group(1)
+
+
+def _consent_form(html: str) -> dict[str, str]:
+    """The hidden fields of the consent form: csrf_token and request_id."""
+    fields = dict(
+        re.findall(r'<input type="hidden" name="(\w+)" value="([^"]*)"', html)
+    )
+    assert set(fields) == {"csrf_token", "request_id"}
+    return fields
 
 
 @pytest.fixture
@@ -139,9 +154,12 @@ class TestOAuthAuthorizeFlow:
         resp = client.get(AUTHORIZE_QUERY)
         assert resp.status_code == 302
         assert resp.headers["Location"] == "/login"
-        assert "req-tok-abc123" not in resp.headers["Location"]
+        assert resp.headers["Cache-Control"] == "no-store"
+        assert calls == []
         with client.session_transaction() as sess:
-            assert sess["oauth_request"] == "req-tok-abc123"
+            assert "oauth_request" not in sess
+            saved_query = sess["oauth_query"][0]
+        assert parse_qs(saved_query) == parse_qs(urlsplit(AUTHORIZE_QUERY).query)
 
         login_page = client.get("/login")
         csrf = _csrf_from_html(login_page.get_data(as_text=True))
@@ -153,10 +171,18 @@ class TestOAuthAuthorizeFlow:
         assert login_resp.headers["Location"] == "/oauth/authorize"
         with client.session_transaction() as sess:
             assert sess["user"] == "wlanpi"
-            assert sess["oauth_request"] == "req-tok-abc123"
+            assert sess["oauth_query"][0] == saved_query
+        assert calls == []
 
-        consent = client.get("/oauth/authorize")
+        resumed = client.get("/oauth/authorize")
+        assert resumed.status_code == 302
+        assert resumed.headers["Location"] == f"/oauth/authorize?{saved_query}"
+        with client.session_transaction() as sess:
+            assert "oauth_query" not in sess
+
+        consent = client.get(resumed.headers["Location"])
         assert consent.status_code == 200
+        assert consent.headers["Cache-Control"] == "no-store"
         html = consent.get_data(as_text=True)
         assert "Claude Desktop (mcp-remote)" in html
         assert "Self-registered, unverified" in html
@@ -169,14 +195,14 @@ class TestOAuthAuthorizeFlow:
         assert "frame-ancestors 'none'" in csp
         assert "upgrade-insecure-requests" not in csp
 
-        assert calls[0][0] == "POST"
-        assert calls[0][1] == oauth_client.CORE_OAUTH_AUTHORIZE_URL
-        assert calls[0][2]["client_id"] == "dcr-client-1"
-        assert calls[1] == (
-            "GET",
-            f"{oauth_client.CORE_OAUTH_REQUESTS_URL}/req-tok-abc123",
-            None,
-        )
+        assert _consent_form(html)["request_id"] == "req-tok-abc123"
+        assert [(method, url) for method, url, _body in calls] == [
+            ("POST", oauth_client.CORE_OAUTH_AUTHORIZE_URL)
+        ]
+        assert calls[0][2] == {
+            key: values[0]
+            for key, values in parse_qs(urlsplit(AUTHORIZE_QUERY).query).items()
+        }
 
     def test_expired_password_path_resumes_consent(self, client, monkeypatch):
         def fake_oauth_api(method, url, json_body=None, **kwargs):
@@ -222,7 +248,7 @@ class TestOAuthAuthorizeFlow:
         assert cp_resp.status_code == 302
         assert cp_resp.headers["Location"] == "/oauth/authorize"
 
-        consent = client.get("/oauth/authorize")
+        consent = client.get("/oauth/authorize", follow_redirects=True)
         assert consent.status_code == 200
         assert "Claude Desktop (mcp-remote)" in consent.get_data(as_text=True)
 
@@ -263,18 +289,26 @@ class TestOAuthAuthorizeFlow:
             if url == oauth_client.CORE_OAUTH_AUTHORIZE_URL:
                 return FakeResponse(PENDING_REQUEST)
             if url == f"{oauth_client.CORE_OAUTH_REQUESTS_URL}/req-tok-abc123/decision":
+                if decisions:
+                    raise _http_error(
+                        {
+                            "error": "invalid_request",
+                            "error_description": "Unknown or completed request",
+                            "redirectable": False,
+                        },
+                        status_code=400,
+                    )
                 decisions.append(json_body)
                 return FakeResponse({"redirect_url": callback})
             raise AssertionError(f"Unexpected oauth URL: {url}")
 
         monkeypatch.setattr(oauth_client, "make_api_request", fake_oauth_api)
 
-        consent = client.get(AUTHORIZE_QUERY)
-        csrf = _csrf_from_html(consent.get_data(as_text=True))
+        form = _consent_form(client.get(AUTHORIZE_QUERY).get_data(as_text=True))
 
         resp = client.post(
             "/oauth/authorize",
-            data={"csrf_token": csrf, "decision": "approve"},
+            data={**form, "decision": "approve"},
         )
         assert resp.status_code == 303
         assert resp.headers["Location"] == callback
@@ -284,12 +318,13 @@ class TestOAuthAuthorizeFlow:
         with client.session_transaction() as sess:
             assert "oauth_request" not in sess
 
-        # Re-submitting after consumption must not call core again.
+        # Core decides a request once; a second post of the form is an error page.
         replay = client.post(
             "/oauth/authorize",
-            data={"csrf_token": csrf, "decision": "approve"},
+            data={**form, "decision": "approve"},
         )
         assert replay.status_code == 400
+        assert "Location" not in replay.headers
         assert len(decisions) == 1
 
     def test_deny_returns_303_access_denied_and_clears_session(
@@ -311,10 +346,10 @@ class TestOAuthAuthorizeFlow:
 
         monkeypatch.setattr(oauth_client, "make_api_request", fake_oauth_api)
 
-        csrf = _csrf_from_html(client.get(AUTHORIZE_QUERY).get_data(as_text=True))
+        form = _consent_form(client.get(AUTHORIZE_QUERY).get_data(as_text=True))
         resp = client.post(
             "/oauth/authorize",
-            data={"csrf_token": csrf, "decision": "deny"},
+            data={**form, "decision": "deny"},
         )
         assert resp.status_code == 303
         assert resp.headers["Location"] == callback
@@ -335,19 +370,18 @@ class TestOAuthAuthorizeFlow:
 
         monkeypatch.setattr(oauth_client, "make_api_request", fake_oauth_api)
 
-        client.get(AUTHORIZE_QUERY)
-        resp = client.post("/oauth/authorize", data={"decision": "approve"})
+        form = _consent_form(client.get(AUTHORIZE_QUERY).get_data(as_text=True))
+        resp = client.post(
+            "/oauth/authorize",
+            data={"request_id": form["request_id"], "decision": "approve"},
+        )
         assert resp.status_code == 400
         assert not called
-        with client.session_transaction() as sess:
-            assert sess["oauth_request"] == "req-tok-abc123"
 
     def test_account_still_allowed_enforced_before_consent(self, client, monkeypatch):
         _sign_in(client, monkeypatch)
 
         def fake_oauth_api(method, url, json_body=None, **kwargs):
-            if url == oauth_client.CORE_OAUTH_AUTHORIZE_URL:
-                return FakeResponse(PENDING_REQUEST)
             raise AssertionError(f"Unexpected oauth URL: {url}")
 
         monkeypatch.setattr(oauth_client, "make_api_request", fake_oauth_api)
@@ -360,11 +394,13 @@ class TestOAuthAuthorizeFlow:
         assert resp.headers["Location"] == "/login"
         with client.session_transaction() as sess:
             assert "user" not in sess
-            assert sess["oauth_request"] == "req-tok-abc123"
+            assert "oauth_query" in sess
 
     def test_non_redirectable_error_renders_page_and_never_redirects(
         self, client, monkeypatch
     ):
+        _sign_in(client, monkeypatch)
+
         def fake_oauth_api(method, url, json_body=None, **kwargs):
             raise _http_error(
                 {
@@ -408,10 +444,10 @@ class TestOAuthAuthorizeFlow:
 
         monkeypatch.setattr(oauth_client, "make_api_request", fake_oauth_api)
 
-        csrf = _csrf_from_html(client.get(AUTHORIZE_QUERY).get_data(as_text=True))
+        form = _consent_form(client.get(AUTHORIZE_QUERY).get_data(as_text=True))
         resp = client.post(
             "/oauth/authorize",
-            data={"csrf_token": csrf, "decision": "approve"},
+            data={**form, "decision": "approve"},
         )
         assert resp.status_code == 400
         assert "Location" not in resp.headers
@@ -426,6 +462,8 @@ class TestOAuthAuthorizeFlow:
         assert "Duplicate" in resp.get_data(as_text=True)
 
     def test_core_unavailable_renders_503(self, client, monkeypatch):
+        _sign_in(client, monkeypatch)
+
         def boom(*args, **kwargs):
             raise requests.ConnectionError("core down")
 
@@ -450,10 +488,10 @@ class TestOAuthAuthorizeFlow:
 
         monkeypatch.setattr(oauth_client, "make_api_request", fake_oauth_api)
 
-        csrf = _csrf_from_html(client.get(AUTHORIZE_QUERY).get_data(as_text=True))
+        form = _consent_form(client.get(AUTHORIZE_QUERY).get_data(as_text=True))
         resp = client.post(
             "/oauth/authorize",
-            data={"csrf_token": csrf, "decision": "approve"},
+            data={**form, "decision": "approve"},
         )
         assert resp.status_code == 503
         html = resp.get_data(as_text=True)
@@ -485,10 +523,10 @@ class TestOAuthAuthorizeFlow:
 
         monkeypatch.setattr(oauth_client, "make_api_request", fake_oauth_api)
 
-        csrf = _csrf_from_html(client.get(AUTHORIZE_QUERY).get_data(as_text=True))
+        form = _consent_form(client.get(AUTHORIZE_QUERY).get_data(as_text=True))
         resp = client.post(
             "/oauth/authorize",
-            data={"csrf_token": csrf, "decision": "approve"},
+            data={**form, "decision": "approve"},
         )
         assert resp.status_code == 400
         assert 'href="/oauth/authorize"' not in resp.get_data(as_text=True)
@@ -534,10 +572,10 @@ class TestOAuthAuthorizeFlow:
 
         monkeypatch.setattr(oauth_client, "make_api_request", fake_oauth_api)
 
-        csrf = _csrf_from_html(client.get(AUTHORIZE_QUERY).get_data(as_text=True))
+        form = _consent_form(client.get(AUTHORIZE_QUERY).get_data(as_text=True))
         resp = client.post(
             "/oauth/authorize",
-            data={"csrf_token": csrf, "decision": "approve"},
+            data={**form, "decision": "approve"},
         )
         assert resp.status_code == 503
         assert 'href="/oauth/authorize"' in resp.get_data(as_text=True)
@@ -555,7 +593,7 @@ class TestOAuthAuthorizeFlow:
         approved = client.post(
             "/oauth/authorize",
             data={
-                "csrf_token": _csrf_from_html(retry.get_data(as_text=True)),
+                **_consent_form(retry.get_data(as_text=True)),
                 "decision": "approve",
             },
         )
@@ -564,6 +602,134 @@ class TestOAuthAuthorizeFlow:
         assert decisions == [{"username": "wlanpi", "approve": True}]
         with client.session_transaction() as sess:
             assert "oauth_request" not in sess
+
+    def test_each_consent_page_decides_its_own_request(self, client, monkeypatch):
+        _sign_in(client, monkeypatch)
+        issued = iter(["req-first", "req-second"])
+        decided: list[str] = []
+
+        def fake_oauth_api(method, url, json_body=None, **kwargs):
+            if url == oauth_client.CORE_OAUTH_AUTHORIZE_URL:
+                return FakeResponse({**PENDING_REQUEST, "request_id": next(issued)})
+            decided.append(url)
+            return FakeResponse({"redirect_url": "http://localhost:33418/cb?code=c"})
+
+        monkeypatch.setattr(oauth_client, "make_api_request", fake_oauth_api)
+
+        first = _consent_form(client.get(AUTHORIZE_QUERY).get_data(as_text=True))
+        second = _consent_form(client.get(AUTHORIZE_QUERY).get_data(as_text=True))
+        assert (first["request_id"], second["request_id"]) == (
+            "req-first",
+            "req-second",
+        )
+
+        for form in (first, second):
+            resp = client.post("/oauth/authorize", data={**form, "decision": "approve"})
+            assert resp.status_code == 303
+        assert decided == [
+            f"{oauth_client.CORE_OAUTH_REQUESTS_URL}/req-first/decision",
+            f"{oauth_client.CORE_OAUTH_REQUESTS_URL}/req-second/decision",
+        ]
+
+    def test_post_without_request_id_never_calls_core(self, client, monkeypatch):
+        _sign_in(client, monkeypatch)
+
+        def fail(*args, **kwargs):
+            raise AssertionError("core must not be called without a request id")
+
+        monkeypatch.setattr(oauth_client, "make_api_request", fail)
+        csrf = _csrf_from_html(client.get("/settings").get_data(as_text=True))
+        resp = client.post(
+            "/oauth/authorize", data={"csrf_token": csrf, "decision": "approve"}
+        )
+        assert resp.status_code == 400
+        assert "Location" not in resp.headers
+
+    def test_signed_out_query_too_long_for_the_session_is_refused(
+        self, client, monkeypatch
+    ):
+        def fail(*args, **kwargs):
+            raise AssertionError("core must not be called before sign-in")
+
+        monkeypatch.setattr(oauth_client, "make_api_request", fail)
+        resp = client.get(f"{AUTHORIZE_QUERY}&scope={'s' * MAX_SAVED_QUERY}")
+        assert resp.status_code == 400
+        assert "too long" in resp.get_data(as_text=True)
+        with client.session_transaction() as sess:
+            assert "oauth_query" not in sess
+
+    def test_saved_query_expires(self, client, monkeypatch):
+        monkeypatch.setattr("wlanpi_webui.oauth.oauth.boot_clock", lambda: 1000.0)
+        assert client.get(AUTHORIZE_QUERY).headers["Location"] == "/login"
+        _sign_in(client, monkeypatch)
+
+        def fail(*args, **kwargs):
+            raise AssertionError("core must not be called for an expired request")
+
+        monkeypatch.setattr(oauth_client, "make_api_request", fail)
+        monkeypatch.setattr(
+            "wlanpi_webui.oauth.oauth.boot_clock",
+            lambda: 1000.0 + SAVED_QUERY_LIFETIME + 1,
+        )
+        resp = client.get("/oauth/authorize")
+        assert resp.status_code == 400
+        assert "expired" in resp.get_data(as_text=True)
+        with client.session_transaction() as sess:
+            assert "oauth_query" not in sess
+
+    def test_decision_from_disallowed_account_resumes_after_sign_in(
+        self, client, monkeypatch
+    ):
+        _sign_in(client, monkeypatch)
+        decisions: list[dict] = []
+
+        def fake_oauth_api(method, url, json_body=None, **kwargs):
+            if url == oauth_client.CORE_OAUTH_AUTHORIZE_URL:
+                return FakeResponse(PENDING_REQUEST)
+            if url == f"{oauth_client.CORE_OAUTH_REQUESTS_URL}/req-tok-abc123":
+                return FakeResponse(PENDING_REQUEST)
+            decisions.append(json_body)
+            return FakeResponse({"redirect_url": "http://localhost:33418/cb?code=c"})
+
+        monkeypatch.setattr(oauth_client, "make_api_request", fake_oauth_api)
+        form = _consent_form(client.get(AUTHORIZE_QUERY).get_data(as_text=True))
+
+        monkeypatch.setattr(
+            "wlanpi_webui.oauth.oauth.account_still_allowed", lambda: False
+        )
+        resp = client.post("/oauth/authorize", data={**form, "decision": "approve"})
+        assert resp.status_code == 302
+        assert resp.headers["Location"] == "/login"
+        assert decisions == []
+        with client.session_transaction() as sess:
+            assert "user" not in sess
+            assert sess["oauth_request"] == "req-tok-abc123"
+
+        monkeypatch.setattr(
+            "wlanpi_webui.oauth.oauth.account_still_allowed", lambda: True
+        )
+        _sign_in(client, monkeypatch)
+        consent = client.get("/oauth/authorize")
+        assert consent.status_code == 200
+        assert _consent_form(consent.get_data(as_text=True))["request_id"] == (
+            "req-tok-abc123"
+        )
+
+    def test_consent_page_escapes_core_values(self, client, monkeypatch):
+        _sign_in(client, monkeypatch)
+        hostile = {
+            **PENDING_REQUEST,
+            "client_name": "<script>alert(1)</script>",
+            "request_id": '"><script>alert(2)</script>',
+            "scope": "<b>wlanpi</b>",
+        }
+        monkeypatch.setattr(
+            oauth_client, "make_api_request", lambda *a, **k: FakeResponse(hostile)
+        )
+        html = client.get(AUTHORIZE_QUERY).get_data(as_text=True)
+        assert "<script>alert" not in html
+        assert "<b>wlanpi</b>" not in html
+        assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html
 
     def test_other_pages_keep_global_csp(self, client, monkeypatch):
         login_resp = client.get("/login")

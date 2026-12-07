@@ -32,6 +32,7 @@
 </dl>
 <form method="post" action="{{ url_for('oauth.authorize') }}">
   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <input type="hidden" name="request_id" value="{{ request_id }}">
   <div class="uk-margin uk-grid-small uk-child-width-1-2" uk-grid>
     <div>
       <button class="uk-button uk-button-default uk-width-1-1" type="submit" name="decision" value="deny">Deny</button>
