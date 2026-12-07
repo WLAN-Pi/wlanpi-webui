@@ -134,7 +134,7 @@ line-length = 88
 # docstrings surface as API/tool descriptions, but WebUI has no such surface,
 # so they would only add boilerplate. E501 is owned by `ruff format`: the
 # formatter leaves long string lines alone, so linting them is unsatisfiable.
-select = ["E", "W", "F", "I", "B", "BLE", "C4", "UP", "RUF"]
+select = ["E", "W", "F", "I", "B", "BLE", "C4", "UP", "RUF", "PGH003", "PGH004"]
 # BLE001 was ignored by the previous gate: service boundaries intentionally
 # catch Exception and return an error page rather than crashing the request.
 ignore = ["E501", "BLE001"]
