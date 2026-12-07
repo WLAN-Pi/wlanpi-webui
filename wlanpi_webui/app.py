@@ -103,6 +103,12 @@ def create_app(config_class=Config):
     app.register_blueprint(auth_bp)
     app.logger.debug("auth blueprint registered")
 
+    app.logger.debug("registering oauth blueprint")
+    from wlanpi_webui.oauth import bp as oauth_bp
+
+    app.register_blueprint(oauth_bp)
+    app.logger.debug("oauth blueprint registered")
+
     app.logger.debug("registering errors blueprint")
     from wlanpi_webui.errors import bp as errors_bp
 
@@ -277,11 +283,14 @@ def create_app(config_class=Config):
 
     @app.after_request
     def set_content_security_policy(response):
-        response.headers["Content-Security-Policy"] = (
-            WASM_CONTENT_SECURITY_POLICY
-            if request.endpoint in WASM_ENDPOINTS
-            else CONTENT_SECURITY_POLICY
-        )
+        # Endpoints with per-response CSP (e.g. /oauth/authorize) set their own
+        # header before after_request runs; keep it intact.
+        if "Content-Security-Policy" not in response.headers:
+            response.headers["Content-Security-Policy"] = (
+                WASM_CONTENT_SECURITY_POLICY
+                if request.endpoint in WASM_ENDPOINTS
+                else CONTENT_SECURITY_POLICY
+            )
         response.headers["X-Content-Type-Options"] = "nosniff"
         return response
 
@@ -373,7 +382,7 @@ def create_app(config_class=Config):
             return None
         if request.endpoint is None:
             return None
-        if request.blueprint in ("auth", "errors"):
+        if request.blueprint in ("auth", "errors", "oauth"):
             return None
         if is_htmx(request) or request.headers.get("X-Requested-With"):
             return "", 401

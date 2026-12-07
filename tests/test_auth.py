@@ -719,8 +719,14 @@ class TestRequestHardening:
             for line in conf.splitlines()
             if "X-Frame-Options" in line and not line.strip().startswith("#")
         ]
-        # server level on the WebUI, LibreSpeed and Grafana origins
-        assert directives == ['add_header X-Frame-Options "SAMEORIGIN" always;'] * 3
+        # server level on the WebUI, LibreSpeed and Grafana origins, plus
+        # stricter DENY on the OAuth authorize consent endpoint
+        assert directives == [
+            'add_header X-Frame-Options "SAMEORIGIN" always;',
+            'add_header X-Frame-Options "DENY" always;',
+            'add_header X-Frame-Options "SAMEORIGIN" always;',
+            'add_header X-Frame-Options "SAMEORIGIN" always;',
+        ]
 
     @pytest.mark.parametrize(
         "location, target",

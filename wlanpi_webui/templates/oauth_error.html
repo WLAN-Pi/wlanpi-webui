@@ -1,0 +1,24 @@
+{% extends "auth/base.html" %}
+{% block title %}WLAN Pi: Authorization Error{% endblock %}
+{% block heading %}Authorization error{% endblock %}
+{% block subtitle %}{{ hostname }}{% endblock %}
+{% block content %}
+<div class="uk-alert-danger" uk-alert>
+  <p>{{ error }}</p>
+  {% if error_code %}
+  <p class="uk-text-meta">Error code: <code>{{ error_code }}</code></p>
+  {% endif %}
+</div>
+{% if retry_url %}
+<div class="uk-margin">
+  <a class="uk-button uk-button-primary uk-width-1-1" href="{{ retry_url }}">Try again</a>
+</div>
+{% endif %}
+<div class="uk-margin">
+  {% if current_user %}
+  <a class="uk-button uk-button-default uk-width-1-1" href="/">Return to dashboard</a>
+  {% else %}
+  <a class="uk-button uk-button-default uk-width-1-1" href="{{ url_for('auth.login') }}">Go to login</a>
+  {% endif %}
+</div>
+{% endblock %}
