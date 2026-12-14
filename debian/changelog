@@ -1,3 +1,26 @@
+wlanpi-webui (1.21.19) unstable; urgency=medium
+
+  * Derive the Profiler status badge and Apps card state from systemd
+    and live CLI profiler PIDs instead of stale /run status files,
+    ignore stale info.json files, and block Start while a CLI profiler
+    run is active (#195, closes #190).
+  * Keep the Web CLI shell alive across browser back/forward cache
+    navigation and across multiple open tabs, retry failed restarts with
+    backoff, reap idle or revoked-session shells on non-static requests,
+    and return 400 on non-object JSON bodies (#197, closes #189, #191).
+  * Show starting, stopping, and failed systemd unit states on Apps,
+    Profiler, and Grafana toggles, disable toggles while transitioning
+    or in flight, and wait up to 2 s to report systemd results in toasts
+    (#196, closes #192).
+  * Time navbar health alert and template context caches with
+    CLOCK_BOOTTIME so backward NTP clock steps do not freeze alerts
+    (#194, closes #193).
+  * Update certifi to 2026.10.19 (#186).
+  * Build with debhelper-compat 13 targeting Debian trixie (#188) and
+    switch to Debian source format 3.0 (native) with no Debian revision.
+
+ -- Josh Schmelzle <josh@joshschmelzle.com>  Mon, 14 Dec 2026 09:52:59 -0500
+
 wlanpi-webui (1.21.18-1) unstable; urgency=medium
 
   * Serve LibreSpeed on https://<host>:8443 and Grafana on
