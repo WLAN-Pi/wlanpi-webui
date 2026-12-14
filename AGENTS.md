@@ -1,5 +1,7 @@
 # Guidance for coding agents
 
+Follow the org-wide agent guidance in [WLAN-Pi/developers](https://github.com/WLAN-Pi/developers/blob/main/agents/AGENTS.md).
+
 wlanpi-webui is the Flask web interface for the WLAN Pi. Gunicorn serves the
 app behind nginx, and the package ships as a Debian package. The Python
 package is `wlanpi_webui`; tests are in `tests`.
