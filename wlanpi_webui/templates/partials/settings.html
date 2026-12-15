@@ -23,6 +23,10 @@
         <h2 class="uk-card-title">Session</h2>
         <p class="uk-text-meta">Signed in as <strong>{{ current_user }}</strong>.</p>
         <div class="settings-actions">
+          <a class="uk-button uk-button-default" href="{{ url_for('settings.connected_apps') }}"
+            hx-get="{{ url_for('settings.connected_apps') }}" hx-target="#content" hx-swap="innerHTML" hx-push-url="true">
+            Connected apps
+          </a>
           <form method="post" action="{{ url_for('auth.logout') }}" class="settings-inline-form">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             <button class="uk-button logout-button" type="submit">Log out</button>
